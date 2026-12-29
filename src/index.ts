@@ -49,16 +49,24 @@ function describeError(error: unknown): string {
   return messages.join(": ");
 }
 
+function requiredEnv(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value.length === 0) {
+    throw new Error(`Required environment variable ${name} is missing`);
+  }
+  return value;
+}
+
 async function run(): Promise<void> {
   const env = {
-    repositoryOwner: process.env.GITHUB_REPOSITORY_OWNER!,
-    repositoryId: process.env.GITHUB_REPOSITORY_ID!,
-    actionRepository: process.env.GITHUB_ACTION_REPOSITORY!,
+    repositoryOwner: requiredEnv("GITHUB_REPOSITORY_OWNER"),
+    repositoryId: requiredEnv("GITHUB_REPOSITORY_ID"),
+    actionRepository: requiredEnv("GITHUB_ACTION_REPOSITORY"),
   };
   const inputs = {
-    originalPath: process.env.INPUT_ORIGINAL!,
+    originalPath: requiredEnv("INPUT_ORIGINAL"),
     cachePath: process.env.INPUT_CACHE || undefined,
-    outputPath: process.env.INPUT_OUTPUT!,
+    outputPath: requiredEnv("INPUT_OUTPUT"),
     threshold: Number(process.env.INPUT_THRESHOLD),
   };
   await main(env, inputs);
