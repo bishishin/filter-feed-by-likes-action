@@ -1,12 +1,6 @@
-import { Clock, Effect, Option } from "effect";
 import * as gen from "feed";
 import type parser from "rss-parser";
-import {
-  type ApiFetchError,
-  type ApiService,
-  HatenaCounts,
-  type ScoreApi,
-} from "./score.ts";
+import type { ScoreApi } from "./score.ts";
 
 export interface ActionEnvironment {
   readonly repositoryOwner: string;
@@ -16,7 +10,7 @@ export interface ActionEnvironment {
 
 export interface ActionInputs {
   readonly originalPath: string;
-  readonly cachePath: Option.Option<string>;
+  readonly cachePath: string | undefined;
   readonly outputPath: string;
   readonly threshold: number;
 }
@@ -25,32 +19,34 @@ export class FeedGenerator {
   private readonly env: ActionEnvironment;
   private readonly inputs: ActionInputs;
   private readonly scoreApi: ScoreApi;
+  private readonly now: () => Date;
 
-  constructor(env: ActionEnvironment, inputs: ActionInputs) {
+  constructor(
+    env: ActionEnvironment,
+    inputs: ActionInputs,
+    scoreApi: ScoreApi,
+    now: () => Date = () => new Date(),
+  ) {
     this.env = env;
     this.inputs = inputs;
-    this.scoreApi = new HatenaCounts();
+    this.scoreApi = scoreApi;
+    this.now = now;
   }
 
-  public generate(
+  public async generate(
     original: parser.Output<parser.Item>,
     published?: parser.Output<parser.Item>,
-  ): Effect.Effect<gen.Feed, ApiFetchError | Error, ApiService> {
-    return Effect.Do.pipe(
-      Effect.bind("now", () => Clock.currentTimeMillis),
-      Effect.let("publishableItems", () =>
-        this.selectPublishable(original.items, published?.items ?? []),
-      ),
-      Effect.bind("scores", ({ publishableItems }) =>
-        this.scoreApi.fetch(new Set(publishableItems.map((v) => v.link))),
-      ),
-      Effect.let("newItems", ({ publishableItems, scores }) =>
-        this.publishItemsOnHighScore(publishableItems, scores),
-      ),
-      Effect.map(({ newItems, now }) =>
-        this.createFeed(newItems, now, original, published),
-      ),
+  ): Promise<gen.Feed> {
+    const now = this.now();
+    const publishableItems = this.selectPublishable(
+      original.items,
+      published?.items ?? [],
     );
+    const scores = await this.scoreApi.fetch(
+      new Set(publishableItems.map((v) => v.link)),
+    );
+    const newItems = this.publishItemsOnHighScore(publishableItems, scores);
+    return this.createFeed(newItems, now, original, published);
   }
 
   protected selectPublishable(
@@ -58,13 +54,12 @@ export class FeedGenerator {
     publishedItems: readonly parser.Item[],
   ): readonly gen.Item[] {
     const publishedLinks = new Set(
-      publishedItems
-        .map((item) => Option.fromNullable(item.link))
-        .flatMap(Option.toArray),
+      publishedItems.map((item) => item.link).filter(isPresent),
     );
+    const now = this.now();
     return fetchedItems
-      .map(convertFeedItem)
-      .flatMap(Option.toArray)
+      .map((item) => convertFeedItem(item, now))
+      .filter(isPresent)
       .filter((item) => !publishedLinks.has(item.link));
   }
 
@@ -79,13 +74,15 @@ export class FeedGenerator {
 
   private createFeed(
     newItems: readonly gen.Item[],
-    updateAtMilliseconds: number,
+    updateAt: Date,
     original: parser.Output<parser.Item>,
     published?: parser.Output<parser.Item>,
   ): gen.Feed {
     const publishedItems =
-      published?.items.map(convertFeedItem).flatMap(Option.toArray) ?? [];
-    const base = this.buildBaseFeed(original, new Date(updateAtMilliseconds));
+      published?.items
+        .map((item) => convertFeedItem(item, updateAt))
+        .filter(isPresent) ?? [];
+    const base = this.buildBaseFeed(original, updateAt);
     for (const item of [...newItems, ...publishedItems]) {
       base.addItem(item);
     }
@@ -115,14 +112,28 @@ export class FeedGenerator {
   }
 }
 
-function convertFeedItem(item: parser.Item): Option.Option<gen.Item> {
-  return Option.fromNullable(item.link).pipe(
-    Option.map((l) => ({
-      title: item.title ?? "",
-      link: l,
-      date: item.isoDate ? new Date(item.isoDate) : new Date(),
-      ...(item.pubDate && { published: new Date(item.pubDate) }),
-      ...(item.creator && { author: [{ name: item.creator }] }),
-    })),
-  );
+/** null / undefined だけを除外する(空文字は有効な値として残す) */
+function isPresent<T>(value: T | null | undefined): value is T {
+  return value !== undefined && value !== null;
+}
+
+/**
+ * linkが無い項目は変換せず undefined を返す
+ * 更新日時が無い項目は fallbackDate(現在時刻)で補う
+ */
+function convertFeedItem(
+  item: parser.Item,
+  fallbackDate: Date,
+): gen.Item | undefined {
+  const { link } = item;
+  if (!isPresent(link)) {
+    return undefined;
+  }
+  return {
+    title: item.title ?? "",
+    link,
+    date: item.isoDate ? new Date(item.isoDate) : fallbackDate,
+    ...(item.pubDate && { published: new Date(item.pubDate) }),
+    ...(item.creator && { author: [{ name: item.creator }] }),
+  };
 }
