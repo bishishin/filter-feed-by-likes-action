@@ -37226,6 +37226,8 @@ module.exports = /*#__PURE__*/JSON.parse('{"amp":"&","apos":"\'","gt":">","lt":"
 /************************************************************************/
 var __webpack_exports__ = {};
 
+;// CONCATENATED MODULE: external "node:fs"
+const external_node_fs_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:fs");
 // EXTERNAL MODULE: external "node:util"
 var external_node_util_ = __nccwpck_require__(7975);
 ;// CONCATENATED MODULE: external "os"
@@ -40173,45 +40175,6 @@ function getIDToken(aud) {
  */
 
 //# sourceMappingURL=core.js.map
-;// CONCATENATED MODULE: ./src/config.ts
-function required(env, name) {
-    const value = env[name];
-    if (value === undefined || value === "") {
-        throw new Error(`Missing required environment variable: ${name}`);
-    }
-    return value;
-}
-// https://docs.github.com/ja/actions/learn-github-actions/variables#default-environment-variables
-function readActionEnvironment(env) {
-    return {
-        repositoryOwner: required(env, "GITHUB_REPOSITORY_OWNER"),
-        repositoryId: required(env, "GITHUB_REPOSITORY_ID"),
-        actionRepository: required(env, "GITHUB_ACTION_REPOSITORY"),
-    };
-}
-// core.getInputを使わずとも、内部実装的にも自動的で設定されるINPUT_*環境変数を見ているため、環境変数利用に合わせる
-// https://docs.github.com/ja/actions/creating-actions/metadata-syntax-for-github-actions#example-specifying-inputs
-function readActionInputs(env) {
-    const thresholdText = required(env, "INPUT_THRESHOLD");
-    // Number() だけだと "0x10" や "1e3" も整数として通るため、10進の整数表記に限定する
-    // 前後の空白は core.getInput と同様に許容する
-    const threshold = Number(thresholdText);
-    if (!/^\s*[+-]?\d+\s*$/.test(thresholdText) ||
-        !Number.isSafeInteger(threshold)) {
-        throw new Error(`Invalid INPUT_THRESHOLD: expected an integer but got "${thresholdText}"`);
-    }
-    // 未指定のinputは空文字で渡されることがあるため、空文字も未指定として扱う
-    const cachePath = env.INPUT_CACHE;
-    return {
-        originalPath: required(env, "INPUT_ORIGINAL"),
-        cachePath: cachePath === undefined || cachePath === "" ? undefined : cachePath,
-        outputPath: required(env, "INPUT_OUTPUT"),
-        threshold,
-    };
-}
-
-;// CONCATENATED MODULE: external "node:fs"
-const external_node_fs_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:fs");
 // EXTERNAL MODULE: ./node_modules/.store/rss-parser@3.13.0-4jBh4mqTjxc0RmwyBPMx1Q/node_modules/rss-parser/index.js
 var rss_parser = __nccwpck_require__(1185);
 var rss_parser_default = /*#__PURE__*/__nccwpck_require__.n(rss_parser);
@@ -40727,8 +40690,23 @@ function convertFeedItem(item, fallbackDate) {
 const promises_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:timers/promises");
 ;// CONCATENATED MODULE: ./src/score.ts
 
+
+
+/**
+ * 配信済みキャッシュを読み込む
+ * - path が undefined、またはファイルが存在しない場合は undefined(初期起動扱い)
+ * - 読み込み・パースに失敗した場合は reject
+ */
+async function loadCacheFile(path) {
+    if (path === undefined || !external_node_fs_namespaceObject.existsSync(path)) {
+        return undefined;
+    }
+    return new (rss_parser_default())().parseString(external_node_fs_namespaceObject.readFileSync(path, "utf-8"));
+}
 /** はてなAPIへの配慮として、リクエスト間に設ける最小間隔 */
 const REQUEST_INTERVAL_MS = 3000;
+/** 応答の無いAPIでジョブが止まり続けないよう、1リクエストの上限時間を設ける */
+const REQUEST_TIMEOUT_MS = 30_000;
 const defaultSleep = (milliseconds) => (0,promises_namespaceObject.setTimeout)(milliseconds);
 /**
  * 配列を size 件ずつのチャンクに分割する純粋関数。
@@ -40759,25 +40737,27 @@ function parseHatenaCounts(json) {
     return counts;
 }
 class HatenaCounts {
-    api;
     sleep;
-    constructor(api, sleep = defaultSleep) {
-        this.api = api;
+    constructor(sleep = defaultSleep) {
         this.sleep = sleep;
     }
     /**
      * リクエストは並列にせず逐次実行する。
-     * 2回目以降のリクエストの前に REQUEST_INTERVAL_MS 待機する。
+     * 各リクエストの前に REQUEST_INTERVAL_MS 待機する。
      */
     async fetch(links) {
         const url = "https://bookmark.hatenaapis.com/count/entries";
         const result = new Map();
         const paramsList = HatenaCounts.buildParamsList(links);
-        for (const [index, params] of paramsList.entries()) {
-            if (index > 0) {
-                await this.sleep(REQUEST_INTERVAL_MS);
+        for (const params of paramsList) {
+            await this.sleep(REQUEST_INTERVAL_MS);
+            const response = await fetch(`${url}?${params.toString()}`, {
+                signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+            });
+            if (!response.ok) {
+                throw new Error(`${response.status}\t${url}`);
             }
-            const counts = parseHatenaCounts(await this.api.getJson(url, params));
+            const counts = parseHatenaCounts(await response.json());
             for (const [link, count] of counts) {
                 result.set(link, count);
             }
@@ -40789,30 +40769,6 @@ class HatenaCounts {
     }
 }
 
-;// CONCATENATED MODULE: ./src/main.ts
-
-
-
-
-async function main(env, inputs, api, now) {
-    const origFeed = await new (rss_parser_default())().parseString(external_node_fs_namespaceObject.readFileSync(inputs.originalPath, "utf-8"));
-    const cacheFeed = await loadCacheFile(inputs.cachePath);
-    const feed = await new FeedGenerator(env, inputs, new HatenaCounts(api), now).generate(origFeed, cacheFeed);
-    external_node_fs_namespaceObject.writeFileSync(inputs.outputPath, feed.atom1());
-    return feed;
-}
-/**
- * 配信済みキャッシュを読み込む
- * - path が undefined、またはファイルが存在しない場合は undefined(初期起動扱い)
- * - 読み込み・パースに失敗した場合は reject
- */
-async function loadCacheFile(path) {
-    if (path === undefined || !external_node_fs_namespaceObject.existsSync(path)) {
-        return undefined;
-    }
-    return new (rss_parser_default())().parseString(external_node_fs_namespaceObject.readFileSync(path, "utf-8"));
-}
-
 ;// CONCATENATED MODULE: ./src/index.ts
 /**
  * actionのエントリーポイント
@@ -40822,18 +40778,15 @@ async function loadCacheFile(path) {
 
 
 
-/** 応答の無いAPIでジョブが止まり続けないよう、1リクエストの上限時間を設ける */
-const REQUEST_TIMEOUT_MS = 30_000;
-async function getJson(url, params) {
-    const response = await fetch(`${url}?${params.toString()}`, {
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-        throw new Error(`${response.status}\t${url}`);
-    }
-    return response.json();
+
+
+async function main(env, inputs) {
+    const origFeed = await new (rss_parser_default())().parseString(external_node_fs_namespaceObject.readFileSync(inputs.originalPath, "utf-8"));
+    const cacheFeed = await loadCacheFile(inputs.cachePath);
+    const feed = await new FeedGenerator(env, inputs, new HatenaCounts()).generate(origFeed, cacheFeed);
+    external_node_fs_namespaceObject.writeFileSync(inputs.outputPath, feed.atom1());
+    return feed;
 }
-const api = { getJson };
 /**
  * cause を辿ってエラーメッセージを連結する
  * fetch の失敗は message が "fetch failed" だけで、本当の原因(DNS解決失敗など)は cause に入るため
@@ -40852,10 +40805,26 @@ function describeError(error) {
     }
     return messages.join(": ");
 }
+function requiredEnv(name) {
+    const value = process.env[name];
+    if (value === undefined || value.length === 0) {
+        throw new Error(`Required environment variable ${name} is missing`);
+    }
+    return value;
+}
 async function run() {
-    const env = readActionEnvironment(process.env);
-    const inputs = readActionInputs(process.env);
-    await main(env, inputs, api);
+    const env = {
+        repositoryOwner: requiredEnv("GITHUB_REPOSITORY_OWNER"),
+        repositoryId: requiredEnv("GITHUB_REPOSITORY_ID"),
+        actionRepository: requiredEnv("GITHUB_ACTION_REPOSITORY"),
+    };
+    const inputs = {
+        originalPath: requiredEnv("INPUT_ORIGINAL"),
+        cachePath: process.env.INPUT_CACHE || undefined,
+        outputPath: requiredEnv("INPUT_OUTPUT"),
+        threshold: Number(process.env.INPUT_THRESHOLD),
+    };
+    await main(env, inputs);
 }
 run().catch((error) => {
     setFailed(describeError(error));
