@@ -1,6 +1,6 @@
 import { Then, When, type World } from "@cucumber/cucumber";
 import { expect } from "chai";
-import { loadCacheFile } from "../../src/main.ts";
+import { loadCacheFile } from "../../src/score.ts";
 
 When("配信済みキャッシュファイルが存在しない", function (this: World) {});
 

@@ -1,8 +1,19 @@
+import * as fs from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import parser from "rss-parser";
 
-/** HTTP取得の抽象。テストではモックを渡す */
-export interface ApiService {
-  getJson(url: string, params: URLSearchParams): Promise<unknown>;
+/**
+ * 配信済みキャッシュを読み込む
+ * - path が undefined、またはファイルが存在しない場合は undefined(初期起動扱い)
+ * - 読み込み・パースに失敗した場合は reject
+ */
+export async function loadCacheFile(
+  path: string | undefined,
+): Promise<parser.Output<parser.Item> | undefined> {
+  if (path === undefined || !fs.existsSync(path)) {
+    return undefined;
+  }
+  return new parser().parseString(fs.readFileSync(path, "utf-8"));
 }
 
 /** 指定ミリ秒待機する関数。テストでは仮想時刻を進める偽物を渡す */
@@ -10,6 +21,9 @@ export type Sleep = (milliseconds: number) => Promise<void>;
 
 /** はてなAPIへの配慮として、リクエスト間に設ける最小間隔 */
 export const REQUEST_INTERVAL_MS = 3000;
+
+/** 応答の無いAPIでジョブが止まり続けないよう、1リクエストの上限時間を設ける */
+const REQUEST_TIMEOUT_MS = 30_000;
 
 const defaultSleep: Sleep = (milliseconds) => delay(milliseconds);
 
@@ -50,17 +64,15 @@ export function parseHatenaCounts(json: unknown): Map<string, number> {
 }
 
 export class HatenaCounts implements ScoreApi {
-  private readonly api: ApiService;
   private readonly sleep: Sleep;
 
-  constructor(api: ApiService, sleep: Sleep = defaultSleep) {
-    this.api = api;
+  constructor(sleep: Sleep = defaultSleep) {
     this.sleep = sleep;
   }
 
   /**
    * リクエストは並列にせず逐次実行する。
-   * 2回目以降のリクエストの前に REQUEST_INTERVAL_MS 待機する。
+   * 各リクエストの前に REQUEST_INTERVAL_MS 待機する。
    */
   public async fetch(
     links: ReadonlySet<string>,
@@ -68,11 +80,15 @@ export class HatenaCounts implements ScoreApi {
     const url = "https://bookmark.hatenaapis.com/count/entries";
     const result = new Map<string, number>();
     const paramsList = HatenaCounts.buildParamsList(links);
-    for (const [index, params] of paramsList.entries()) {
-      if (index > 0) {
-        await this.sleep(REQUEST_INTERVAL_MS);
+    for (const params of paramsList) {
+      await this.sleep(REQUEST_INTERVAL_MS);
+      const response = await fetch(`${url}?${params.toString()}`, {
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        throw new Error(`${response.status}\t${url}`);
       }
-      const counts = parseHatenaCounts(await this.api.getJson(url, params));
+      const counts = parseHatenaCounts(await response.json());
       for (const [link, count] of counts) {
         result.set(link, count);
       }

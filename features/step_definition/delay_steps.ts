@@ -7,20 +7,23 @@ class CustomWorld extends World {
 }
 
 When("リクエストが複数回", async function (this: CustomWorld) {
-  // 仮想時刻: sleep が呼ばれると進み、api が呼ばれた時の時刻を記録する
+  // 仮想時刻: sleep が呼ばれると進み、fetch が呼ばれた時の時刻を記録する
   let now = 0;
   const requestTimes: number[] = [];
   const sleep = async (milliseconds: number) => {
     now += milliseconds;
   };
-  const api = {
-    getJson: async () => {
-      requestTimes.push(now);
-      return {};
-    },
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    requestTimes.push(now);
+    return Response.json({});
   };
   const dummyLinks = new Set([...Array(100).keys()].map(String));
-  await new HatenaCounts(api, sleep).fetch(dummyLinks);
+  try {
+    await new HatenaCounts(sleep).fetch(dummyLinks);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
   this.requestTimes = requestTimes;
 });
 

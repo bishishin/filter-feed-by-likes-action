@@ -2,26 +2,34 @@
  * actionのエントリーポイント
  * action環境に依存する実装もここで注入する
  */
+import * as fs from "node:fs";
 import { inspect } from "node:util";
 import * as core from "@actions/core";
-import { readActionEnvironment, readActionInputs } from "./config.ts";
-import { main } from "./main.ts";
-import type { ApiService } from "./score.ts";
+import type * as gen from "feed";
+import parser from "rss-parser";
+import {
+  type ActionEnvironment,
+  type ActionInputs,
+  FeedGenerator,
+} from "./generate.ts";
+import { HatenaCounts, loadCacheFile } from "./score.ts";
 
-/** 応答の無いAPIでジョブが止まり続けないよう、1リクエストの上限時間を設ける */
-const REQUEST_TIMEOUT_MS = 30_000;
-
-async function getJson(url: string, params: URLSearchParams): Promise<unknown> {
-  const response = await fetch(`${url}?${params.toString()}`, {
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    throw new Error(`${response.status}\t${url}`);
-  }
-  return response.json();
+async function main(
+  env: ActionEnvironment,
+  inputs: ActionInputs,
+): Promise<gen.Feed> {
+  const origFeed = await new parser().parseString(
+    fs.readFileSync(inputs.originalPath, "utf-8"),
+  );
+  const cacheFeed = await loadCacheFile(inputs.cachePath);
+  const feed = await new FeedGenerator(
+    env,
+    inputs,
+    new HatenaCounts(),
+  ).generate(origFeed, cacheFeed);
+  fs.writeFileSync(inputs.outputPath, feed.atom1());
+  return feed;
 }
-const api: ApiService = { getJson };
-
 /**
  * cause を辿ってエラーメッセージを連結する
  * fetch の失敗は message が "fetch failed" だけで、本当の原因(DNS解決失敗など)は cause に入るため
@@ -42,9 +50,18 @@ function describeError(error: unknown): string {
 }
 
 async function run(): Promise<void> {
-  const env = readActionEnvironment(process.env);
-  const inputs = readActionInputs(process.env);
-  await main(env, inputs, api);
+  const env = {
+    repositoryOwner: process.env.GITHUB_REPOSITORY_OWNER!,
+    repositoryId: process.env.GITHUB_REPOSITORY_ID!,
+    actionRepository: process.env.GITHUB_ACTION_REPOSITORY!,
+  };
+  const inputs = {
+    originalPath: process.env.INPUT_ORIGINAL!,
+    cachePath: process.env.INPUT_CACHE || undefined,
+    outputPath: process.env.INPUT_OUTPUT!,
+    threshold: Number(process.env.INPUT_THRESHOLD),
+  };
+  await main(env, inputs);
 }
 
 run().catch((error: unknown) => {
